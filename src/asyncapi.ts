@@ -9,8 +9,8 @@ type Documentation = NonNullable<ElysiaOpenAPIConfig['documentation']> & {
 
 const serverRegex = /^(\w+):\/\/([^/]+)(\/.*)?$/
 const pathParamRegex = /{([^}]+)}/g
-const schemaRefRegex = /"#\/components\/schemas\/([^"]+)"/g
-const modelRefRegex = /^#\/components\/schemas\/(.+)$/
+const schemaRefRegex = /"#\/components\/schemas\/([^"/]+)/g
+const modelRefRegex = /^#\/components\/schemas\/([^/]+)$/
 
 const mapSecurityScheme = (
 	scheme: OpenAPIV3_1.ReferenceObject | OpenAPIV3_1.SecuritySchemeObject
@@ -18,6 +18,9 @@ const mapSecurityScheme = (
 	if ('$ref' in scheme) return scheme
 
 	if (scheme.type === 'apiKey') return { ...scheme, type: 'httpApiKey' }
+	// `openapi-types` has no `mutualTLS`
+	if ((scheme.type as string) === 'mutualTLS')
+		return { ...scheme, type: 'X509' }
 	if (scheme.type !== 'oauth2') return scheme
 
 	const flows: Record<string, unknown> = {}
@@ -79,11 +82,25 @@ export function createAsyncAPISchema(
 		components
 	}: Documentation
 ) {
-	const securitySchemes: Record<string, unknown> = Object.create(null)
+	const securitySchemes: Record<
+		string,
+		ReturnType<typeof mapSecurityScheme>
+	> = Object.create(null)
 	for (const [name, scheme] of Object.entries(
 		components?.securitySchemes ?? {}
 	))
 		securitySchemes[name] = mapSecurityScheme(scheme)
+
+	const getSecurity = ([name, scopes]: [string, string[]]) => {
+		const scheme = securitySchemes[name]
+
+		// a `$ref` can't carry the scopes that a route needs
+		return scopes.length &&
+			'type' in scheme &&
+			(scheme.type === 'oauth2' || scheme.type === 'openIdConnect')
+			? { ...scheme, scopes }
+			: { $ref: `#/components/securitySchemes/${name}` }
+	}
 
 	const allSchemas = { ...schemas, ...components?.schemas }
 	const channels: Record<string, unknown> = Object.create(null)
@@ -123,11 +140,9 @@ export function createAsyncAPISchema(
 					? [{ $ref: `#/channels/${id}/messages/${message}` }]
 					: undefined,
 				security: (ws.security ?? security)
-					?.flatMap(Object.keys)
-					.filter((name) => name in securitySchemes)
-					.map((name) => ({
-						$ref: `#/components/securitySchemes/${name}`
-					}))
+					?.flatMap((requirement) => Object.entries(requirement))
+					.filter(([name]) => name in securitySchemes)
+					.map(getSecurity)
 			}
 		}
 

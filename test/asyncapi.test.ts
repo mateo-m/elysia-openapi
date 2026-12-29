@@ -282,6 +282,56 @@ describe('AsyncAPI', () => {
 		expect(components.schemas.toString.properties.a.type).toBe('string')
 	})
 
+	it('adds the schema that a message references a part of', async () => {
+		const Message = {
+			type: 'object',
+			properties: { text: { type: 'string' } }
+		} as const
+		const $ref = '#/components/schemas/Message/properties/text'
+		const app = createApp({
+			documentation: { components: { schemas: { Message } } }
+		}).ws('/chat', { response: t.Ref($ref), message })
+
+		const { channels, components } = await getAsyncAPI(app)
+
+		expect(channels.wsChat.messages.serverMessage).toEqual({
+			payload: { $ref }
+		})
+		expect(components.schemas).toEqual({ Message })
+	})
+
+	it.each(['3.0.3', '3.1.0'] as const)(
+		'documents a null message with OpenAPI %s',
+		async (openapiVersion) => {
+			const app = createApp({ openapiVersion })
+				.model({ Nothing: t.Null() })
+				.ws('/null', { response: t.Null(), message })
+				.ws('/model', { response: 'Nothing', message })
+				.ws('/void', { response: t.Void(), message })
+
+			const { channels, operations } = await getAsyncAPI(app)
+
+			expect(channels.wsNull.messages.serverMessage.payload.type).toBe(
+				'null'
+			)
+			expect(channels.wsModel.messages.serverMessage.name).toBe('Nothing')
+			expect(channels.wsVoid.messages).toEqual({})
+			expect(Object.keys(operations)).toEqual([
+				'wsNullSend',
+				'wsModelSend',
+				'wsVoidReceive'
+			])
+		}
+	)
+
+	it('keeps a null HTTP response without content', async () => {
+		const app = createApp().get('/null', { response: t.Null() }, () => null)
+
+		const { paths } = await getJson(app, '/openapi/json')
+
+		expect(paths['/null'].get.responses['200'].content).toBeUndefined()
+	})
+
 	it('keeps each route when operation ids collide', async () => {
 		const app = createApp()
 			.ws('/a-b', { response: t.String(), message })
@@ -472,6 +522,73 @@ describe('AsyncAPI', () => {
 					}
 				}
 			}
+		})
+	})
+
+	it('keeps the scopes that a route needs', async () => {
+		const oidc = {
+			type: 'openIdConnect',
+			openIdConnectUrl: 'https://example.com/oidc'
+		} as const
+		const app = createApp({
+			documentation: {
+				components: {
+					securitySchemes: {
+						oauth: {
+							type: 'oauth2',
+							flows: {
+								implicit: {
+									authorizationUrl:
+										'https://example.com/auth',
+									scopes: { read: 'Read', write: 'Write' }
+								}
+							}
+						},
+						oidc,
+						bearer: { type: 'http', scheme: 'bearer' }
+					}
+				}
+			}
+		}).ws('/chat', {
+			detail: {
+				security: [
+					{ oauth: ['read'] },
+					{ oidc: ['chat'] },
+					{ bearer: ['admin'] },
+					{ oauth: [] }
+				]
+			},
+			message
+		})
+
+		const { operations, components } = await getAsyncAPI(app)
+
+		expect(operations.wsChatReceive.security).toEqual([
+			{ ...components.securitySchemes.oauth, scopes: ['read'] },
+			{ ...oidc, scopes: ['chat'] },
+			{ $ref: '#/components/securitySchemes/bearer' },
+			{ $ref: '#/components/securitySchemes/oauth' }
+		])
+		expect(components.securitySchemes.oauth.scopes).toBeUndefined()
+	})
+
+	it('converts a mutualTLS scheme to X509', async () => {
+		const app = createApp({
+			documentation: {
+				components: {
+					securitySchemes: {
+						// `openapi-types` has no `mutualTLS`
+						certificate: {
+							type: 'mutualTLS',
+							description: 'Client certificate'
+						} as any
+					}
+				}
+			}
+		}).ws('/chat', { message })
+
+		expect((await getAsyncAPI(app)).components.securitySchemes).toEqual({
+			certificate: { type: 'X509', description: 'Client certificate' }
 		})
 	})
 

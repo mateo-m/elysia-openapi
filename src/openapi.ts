@@ -1062,8 +1062,12 @@ const stripHeaders = <
 	return rest as T
 }
 
-const VOID_RESPONSE_TYPES = new Set(['void', 'null', 'undefined'])
-const PLAIN_RESPONSE_TYPES = new Set([
+const VOID_RESPONSE_TYPES = new Set<string | undefined>([
+	'void',
+	'null',
+	'undefined'
+])
+const PLAIN_RESPONSE_TYPES = new Set<string | undefined>([
 	'string',
 	'number',
 	'integer',
@@ -1073,17 +1077,21 @@ const PLAIN_RESPONSE_TYPES = new Set([
 const toResponseContent = (
 	schema: OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject,
 	type: string | undefined,
-	description: string | undefined
-): OpenAPIV3.ResponseObject['content'] | undefined =>
-	VOID_RESPONSE_TYPES.has(type!)
-		? undefined
-		: PLAIN_RESPONSE_TYPES.has(type!)
-			? { 'text/plain': { schema } }
-			: { 'application/json': { schema } }
+	method: string
+): OpenAPIV3.ResponseObject['content'] | undefined => {
+	// a WebSocket sends `null` as a message
+	const isNullMessage = method === 'ws' && type === 'null'
+	if (VOID_RESPONSE_TYPES.has(type) && !isNullMessage) return
+
+	if (PLAIN_RESPONSE_TYPES.has(type)) return { 'text/plain': { schema } }
+
+	return { 'application/json': { schema } }
+}
 
 const toResponseObject = (
 	schema: InputSchema['body'],
 	status: string,
+	method: string,
 	definitions: Record<string, unknown>,
 	vendors?: MapJsonSchema,
 	openapiVersion: OpenAPIVersion = '3.1.2'
@@ -1099,7 +1107,7 @@ const toResponseObject = (
 		openapiVersion
 	)
 	const headers = toResponseHeaders(schema, vendors, openapiVersion)
-	const content = toResponseContent(responseSchema, type, description)
+	const content = toResponseContent(responseSchema, type, method)
 
 	return {
 		description: description ?? `Response for status ${status}`,
@@ -1485,6 +1493,7 @@ export function toOpenAPISchema(
 					const response = toResponseObject(
 						schema as InputSchema['body'],
 						status,
+						method,
 						definitions,
 						vendors,
 						openapiVersion
@@ -1496,6 +1505,7 @@ export function toOpenAPISchema(
 				const response = toResponseObject(
 					hooks.response as any,
 					'200',
+					method,
 					definitions,
 					vendors,
 					openapiVersion
