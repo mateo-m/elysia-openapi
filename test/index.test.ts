@@ -335,7 +335,10 @@ describe('Swagger', () => {
 				['/openapi', '/openapi', 'openapi/spec.json'],
 				['/openapi', '/openapi/', 'openapi/spec.json'],
 				['/v2/openapi', '/v2/openapi', '/spec.json'],
-				['/v2/openapi', '/v2/openapi/', '/spec.json']
+				['/v2/openapi', '/v2/openapi/', '/spec.json'],
+				['/v2/openapi', '/v2/openapi', '/v2'],
+				['/v2/openapi', '/v2/openapi/', '/v2'],
+				['/v2/openapi', '/v2/openapi', '/v2/']
 			].map((row) => [provider, ...row])
 		)
 	)(

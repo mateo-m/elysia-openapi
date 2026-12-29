@@ -33,9 +33,17 @@ const getRelativePath = (page: string, target: string) => {
 	const to = target.replace(/^\//, '').split('/')
 
 	let shared = 0
-	while (shared < from.length && from[shared] === to[shared]) shared++
+	while (
+		shared < from.length &&
+		shared < to.length - 1 &&
+		from[shared] === to[shared]
+	)
+		shared++
 
-	return '../'.repeat(from.length - shared) + to.slice(shared).join('/')
+	// an empty URL is the page itself
+	return (
+		'../'.repeat(from.length - shared) + to.slice(shared).join('/') || './'
+	)
 }
 
 function isCloudflareWorker() {
