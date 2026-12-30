@@ -172,7 +172,8 @@ export const openapi = <
 								mapJsonSchema
 							)
 						: schema,
-					{ ...documentation, info }
+					{ ...documentation, info },
+					effectiveOpenAPIVersion
 				)
 
 				for (const [path, item] of Object.entries(schema.paths)) {

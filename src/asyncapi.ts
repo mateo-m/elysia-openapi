@@ -1,7 +1,7 @@
 import type { OpenAPIV3, OpenAPIV3_1 } from 'openapi-types'
 
 import { capitalize, type toOpenAPISchema } from './openapi'
-import type { ElysiaOpenAPIConfig } from './types'
+import type { ElysiaOpenAPIConfig, OpenAPIVersion } from './types'
 
 type Documentation = NonNullable<ElysiaOpenAPIConfig['documentation']> & {
 	info: OpenAPIV3_1.InfoObject
@@ -11,6 +11,67 @@ const serverRegex = /^(\w+):\/\/([^/]+)(\/.*)?$/
 const pathParamRegex = /{([^}]+)}/g
 const schemaRefRegex = /"#\/components\/schemas\/([^"/]+)/g
 const modelRefRegex = /^#\/components\/schemas\/([^/]+)$/
+const schemeRefRegex = /^#\/components\/securitySchemes\/([^/]+)$/
+
+const SCHEMA_KEYS = [
+	'items',
+	'additionalProperties',
+	'not',
+	'allOf',
+	'anyOf',
+	'oneOf'
+]
+
+// OpenAPI 3.0 has `nullable` and boolean exclusive limits, JSON Schema doesn't
+const toJSONSchema = (value: unknown): unknown => {
+	if (Array.isArray(value)) return value.map(toJSONSchema)
+	if (!value || typeof value !== 'object') return value
+
+	const { nullable, ...schema } = value as Record<string, unknown>
+
+	for (const key of SCHEMA_KEYS)
+		if (key in schema) schema[key] = toJSONSchema(schema[key])
+
+	if (schema.properties)
+		schema.properties = Object.fromEntries(
+			Object.entries(schema.properties).map(([name, property]) => [
+				name,
+				toJSONSchema(property)
+			])
+		)
+
+	for (const [limit, exclusive] of [
+		['minimum', 'exclusiveMinimum'],
+		['maximum', 'exclusiveMaximum']
+	]) {
+		if (typeof schema[exclusive] !== 'boolean') continue
+
+		if (schema[exclusive]) {
+			schema[exclusive] = schema[limit]
+			delete schema[limit]
+		} else delete schema[exclusive]
+	}
+
+	if (nullable !== true) return schema
+	if (typeof schema.type === 'string')
+		return { ...schema, type: [schema.type, 'null'] }
+
+	return { title: schema.title, anyOf: [schema, { type: 'null' }] }
+}
+
+const describeSecurity = (
+	requirements: OpenAPIV3.SecurityRequirementObject[] = []
+) => {
+	const alternatives = requirements.map(Object.keys)
+	if (alternatives.every((names) => names.length === 1)) return
+
+	return `Authentication: ${alternatives
+		.map(
+			(names) =>
+				names.map((name) => `\`${name}\``).join(' and ') || 'none'
+		)
+		.join(', or ')}`
+}
 
 const mapSecurityScheme = (
 	scheme: OpenAPIV3_1.ReferenceObject | OpenAPIV3_1.SecuritySchemeObject
@@ -80,7 +141,8 @@ export function createAsyncAPISchema(
 		tags,
 		security,
 		components
-	}: Documentation
+	}: Documentation,
+	openapiVersion: OpenAPIVersion
 ) {
 	const securitySchemes: Record<
 		string,
@@ -91,18 +153,57 @@ export function createAsyncAPISchema(
 	))
 		securitySchemes[name] = mapSecurityScheme(scheme)
 
-	const getSecurity = ([name, scopes]: [string, string[]]) => {
+	const resolveScheme = (
+		name: string,
+		seen = new Set<string>()
+	): ReturnType<typeof mapSecurityScheme> | undefined => {
 		const scheme = securitySchemes[name]
+		if (!scheme || !('$ref' in scheme)) return scheme
+
+		const target = scheme.$ref.match(schemeRefRegex)?.[1]
+		if (!target || seen.has(target)) return
+
+		return resolveScheme(target, seen.add(target))
+	}
+
+	const getSecurityEntry = ([name, scopes]: [string, string[]]) => {
+		const scheme = resolveScheme(name)
 
 		// a `$ref` can't carry the scopes that a route needs
 		return scopes.length &&
+			scheme &&
 			'type' in scheme &&
 			(scheme.type === 'oauth2' || scheme.type === 'openIdConnect')
 			? { ...scheme, scopes }
 			: { $ref: `#/components/securitySchemes/${name}` }
 	}
 
-	const allSchemas = { ...schemas, ...components?.schemas }
+	// AsyncAPI needs one scheme of the list, it can't make the list optional
+	const getSecurity = (
+		requirements?: OpenAPIV3.SecurityRequirementObject[]
+	) =>
+		requirements?.some((x) => !Object.keys(x).length)
+			? []
+			: requirements
+					?.flatMap((x) => Object.entries(x))
+					.filter(([name]) => name in securitySchemes)
+					.map(getSecurityEntry)
+
+	const documentedSchemas = components?.schemas ?? {}
+	const allSchemas: Record<
+		string,
+		OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject
+	> = {
+		...schemas,
+		...(openapiVersion.startsWith('3.0.')
+			? Object.fromEntries(
+					Object.entries(documentedSchemas).map(([name, schema]) => [
+						name,
+						toJSONSchema(schema)
+					])
+				)
+			: documentedSchemas)
+	}
 	const channels: Record<string, unknown> = Object.create(null)
 	const operations: Record<string, unknown> = {}
 
@@ -139,10 +240,8 @@ export function createAsyncAPISchema(
 				messages: payload
 					? [{ $ref: `#/channels/${id}/messages/${message}` }]
 					: undefined,
-				security: (ws.security ?? security)
-					?.flatMap((requirement) => Object.entries(requirement))
-					.filter(([name]) => name in securitySchemes)
-					.map(getSecurity)
+				description: describeSecurity(ws.security ?? security),
+				security: getSecurity(ws.security ?? security)
 			}
 		}
 

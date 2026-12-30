@@ -572,6 +572,153 @@ describe('AsyncAPI', () => {
 		expect(components.securitySchemes.oauth.scopes).toBeUndefined()
 	})
 
+	it('keeps the scopes of a route that uses a reference to a scheme', async () => {
+		const oidc = {
+			type: 'openIdConnect',
+			openIdConnectUrl: 'https://example.com/oidc'
+		} as const
+		const $ref = '#/components/securitySchemes/oidc'
+		const app = createApp({
+			documentation: {
+				components: { securitySchemes: { oidc, alias: { $ref } } }
+			}
+		}).ws('/chat', {
+			detail: { security: [{ alias: ['read'] }, { alias: [] }] },
+			message
+		})
+
+		const { operations } = await getAsyncAPI(app)
+
+		expect(operations.wsChatReceive.security).toEqual([
+			{ ...oidc, scopes: ['read'] },
+			{ $ref: '#/components/securitySchemes/alias' }
+		])
+	})
+
+	it('ignores a loop of references between schemes', async () => {
+		const app = createApp({
+			documentation: {
+				components: {
+					securitySchemes: {
+						a: { $ref: '#/components/securitySchemes/b' },
+						b: { $ref: '#/components/securitySchemes/a' }
+					}
+				}
+			}
+		}).ws('/chat', { detail: { security: [{ a: ['read'] }] }, message })
+
+		const { operations } = await getJson(app, '/openapi/asyncapi/json')
+
+		expect(operations.wsChatReceive.security).toEqual([
+			{ $ref: '#/components/securitySchemes/a' }
+		])
+	})
+
+	it('describes security that AsyncAPI has no field for', async () => {
+		const app = createApp({
+			documentation: {
+				components: {
+					securitySchemes: {
+						bearer: { type: 'http', scheme: 'bearer' },
+						session: {
+							type: 'apiKey',
+							in: 'cookie',
+							name: 'session'
+						}
+					}
+				}
+			}
+		})
+			.ws('/both', {
+				detail: { security: [{ bearer: [], session: [] }] },
+				message
+			})
+			.ws('/optional', {
+				detail: { security: [{ bearer: [] }, {}] },
+				message
+			})
+			.ws('/either', {
+				detail: { security: [{ bearer: [] }, { session: [] }] },
+				message
+			})
+
+		const { operations } = await getAsyncAPI(app)
+		const bearer = { $ref: '#/components/securitySchemes/bearer' }
+		const session = { $ref: '#/components/securitySchemes/session' }
+
+		expect(operations.wsBothReceive).toMatchObject({
+			description: 'Authentication: `bearer` and `session`',
+			security: [bearer, session]
+		})
+		expect(operations.wsOptionalReceive).toMatchObject({
+			description: 'Authentication: `bearer`, or none',
+			security: []
+		})
+		expect(operations.wsEitherReceive.description).toBeUndefined()
+		expect(operations.wsEitherReceive.security).toEqual([bearer, session])
+	})
+
+	it('converts the OpenAPI 3.0 schemas from the documentation', async () => {
+		const Manual = {
+			type: 'object',
+			properties: {
+				nullable: { type: 'string', nullable: true },
+				list: {
+					type: 'array',
+					items: { type: 'number', nullable: true }
+				},
+				above: { type: 'number', minimum: 0, exclusiveMinimum: true },
+				below: { type: 'number', maximum: 9, exclusiveMaximum: false },
+				either: {
+					title: 'Either',
+					oneOf: [{ type: 'string' }, { type: 'number' }],
+					nullable: true
+				}
+			},
+			example: { nullable: true }
+		} as any
+		const getApp = (openapiVersion: OpenAPIVersion, schema: object) =>
+			createApp({
+				openapiVersion,
+				documentation: { components: { schemas: { Manual: schema } } }
+			}).ws('/chat', {
+				response: t.Ref('#/components/schemas/Manual'),
+				message
+			})
+
+		const app = getApp('3.0.3', Manual)
+		const { components } = await getAsyncAPI(app)
+
+		expect(components.schemas.Manual).toEqual({
+			type: 'object',
+			properties: {
+				nullable: { type: ['string', 'null'] },
+				list: { type: 'array', items: { type: ['number', 'null'] } },
+				above: { type: 'number', exclusiveMinimum: 0 },
+				below: { type: 'number', maximum: 9 },
+				either: {
+					title: 'Either',
+					anyOf: [
+						{
+							title: 'Either',
+							oneOf: [{ type: 'string' }, { type: 'number' }]
+						},
+						{ type: 'null' }
+					]
+				}
+			},
+			example: { nullable: true }
+		})
+		expect(
+			(await getJson(app, '/openapi/json')).components.schemas.Manual
+		).toEqual(Manual)
+
+		const v31 = { type: ['string', 'null'] }
+		expect(
+			(await getAsyncAPI(getApp('3.1.0', v31))).components.schemas.Manual
+		).toEqual(v31)
+	})
+
 	it('converts a mutualTLS scheme to X509', async () => {
 		const app = createApp({
 			documentation: {

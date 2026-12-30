@@ -81,6 +81,8 @@ new Elysia()
 
 `body` is the message from the client, `response` is the message from the server. `params`, `query`, `headers` and `detail` work as for an HTTP route, `cookie` is not documented
 
+AsyncAPI can't ask for two security schemes at once or make security optional, so the description of the operation says it when a route does
+
 Scalar shows both documents unless `embedSpec` is set, Swagger UI shows the OpenAPI document only
 
 ## enabled
