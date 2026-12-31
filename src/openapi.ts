@@ -696,7 +696,7 @@ export const unwrapSchema = (
 	}
 }
 
-const SCHEMA_OBJECT_MAP_KEYS = new Set([
+export const SCHEMA_OBJECT_MAP_KEYS = new Set([
 	'properties',
 	'patternProperties',
 	'$defs',
@@ -704,9 +704,14 @@ const SCHEMA_OBJECT_MAP_KEYS = new Set([
 	'dependentSchemas'
 ])
 
-const SCHEMA_ARRAY_KEYS = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems'])
+export const SCHEMA_ARRAY_KEYS = new Set([
+	'allOf',
+	'anyOf',
+	'oneOf',
+	'prefixItems'
+])
 
-const SCHEMA_OR_BOOL_KEYS = new Set([
+export const SCHEMA_OR_BOOL_KEYS = new Set([
 	'items',
 	'additionalProperties',
 	'unevaluatedProperties',

@@ -1,11 +1,19 @@
 import type { OpenAPIV3, OpenAPIV3_1 } from 'openapi-types'
 
-import { capitalize, type toOpenAPISchema } from './openapi'
+import {
+	capitalize,
+	SCHEMA_ARRAY_KEYS,
+	SCHEMA_OBJECT_MAP_KEYS,
+	SCHEMA_OR_BOOL_KEYS,
+	type toOpenAPISchema
+} from './openapi'
 import type { ElysiaOpenAPIConfig, OpenAPIVersion } from './types'
 
 type Documentation = NonNullable<ElysiaOpenAPIConfig['documentation']> & {
 	info: OpenAPIV3_1.InfoObject
 }
+
+type AsyncAPISchema = OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject
 
 const serverRegex = /^(\w+):\/\/([^/]+)(\/.*)?$/
 const pathParamRegex = /{([^}]+)}/g
@@ -13,32 +21,37 @@ const schemaRefRegex = /"#\/components\/schemas\/([^"/]+)/g
 const modelRefRegex = /^#\/components\/schemas\/([^/]+)$/
 const schemeRefRegex = /^#\/components\/securitySchemes\/([^/]+)$/
 
-const SCHEMA_KEYS = [
-	'items',
-	'additionalProperties',
-	'not',
-	'allOf',
-	'anyOf',
-	'oneOf'
-]
-
+// AsyncAPI reads JSON Schema, where `discriminator` is the name of a property.
 // OpenAPI 3.0 has `nullable` and boolean exclusive limits, JSON Schema doesn't
-const toJSONSchema = (value: unknown): unknown => {
-	if (Array.isArray(value)) return value.map(toJSONSchema)
+const convertSchema = (value: unknown, isOpenAPI30: boolean): unknown => {
+	if (Array.isArray(value))
+		return value.map((item) => convertSchema(item, isOpenAPI30))
 	if (!value || typeof value !== 'object') return value
 
 	const { nullable, ...schema } = value as Record<string, unknown>
 
-	for (const key of SCHEMA_KEYS)
-		if (key in schema) schema[key] = toJSONSchema(schema[key])
+	for (const [key, child] of Object.entries(schema)) {
+		if (SCHEMA_ARRAY_KEYS.has(key) || SCHEMA_OR_BOOL_KEYS.has(key))
+			schema[key] = convertSchema(child, isOpenAPI30)
 
-	if (schema.properties)
-		schema.properties = Object.fromEntries(
-			Object.entries(schema.properties).map(([name, property]) => [
-				name,
-				toJSONSchema(property)
-			])
-		)
+		if (SCHEMA_OBJECT_MAP_KEYS.has(key))
+			schema[key] = Object.fromEntries(
+				Object.entries(child ?? {}).map(([name, item]) => [
+					name,
+					convertSchema(item, isOpenAPI30)
+				])
+			)
+	}
+
+	const { discriminator } = schema
+	if (
+		discriminator &&
+		typeof discriminator === 'object' &&
+		'propertyName' in discriminator
+	)
+		schema.discriminator = discriminator.propertyName
+
+	if (!isOpenAPI30) return schema
 
 	for (const [limit, exclusive] of [
 		['minimum', 'exclusiveMinimum'],
@@ -52,33 +65,18 @@ const toJSONSchema = (value: unknown): unknown => {
 		} else delete schema[exclusive]
 	}
 
-	if (nullable !== true) return schema
-	if (typeof schema.type === 'string')
-		return { ...schema, type: [schema.type, 'null'] }
+	const types = [schema.type].flat()
+	const alternatives = [schema.anyOf, schema.oneOf].flat() as (
+		OpenAPIV3_1.SchemaObject | undefined
+	)[]
+	const allowsNull =
+		types.includes('null') || alternatives.some((x) => x?.type === 'null')
+
+	if (nullable !== true || allowsNull) return schema
+	if (schema.type) return { ...schema, type: [...types, 'null'] }
 
 	return { title: schema.title, anyOf: [schema, { type: 'null' }] }
 }
-
-const toSchemaObject = (
-	schema: unknown,
-	openapiVersion: OpenAPIVersion
-): object => {
-	// JSON Schema allows a boolean, AsyncAPI needs an object
-	if (schema === true) return {}
-	if (schema === false) return { not: {} }
-
-	return (
-		openapiVersion.startsWith('3.0.') ? toJSONSchema(schema) : schema
-	) as object
-}
-
-// OpenAPI has an object where AsyncAPI has the name of the property
-const convertDiscriminators = <T>(document: T): T =>
-	JSON.parse(JSON.stringify(document), (key, value) =>
-		key === 'discriminator' && typeof value?.propertyName === 'string'
-			? value.propertyName
-			: value
-	)
 
 const describeSecurity = (
 	requirements: OpenAPIV3.SecurityRequirementObject[] = []
@@ -129,15 +127,15 @@ const parseServer = ({
 	}
 }
 
-const getPayload = (body?: object) =>
+const getContentSchema = (body?: object) =>
 	Object.values(
 		(body as OpenAPIV3.ResponseObject | undefined)?.content ?? {}
-	)[0]?.schema as
-		OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject | undefined
+	)[0]?.schema
 
 const getBinding = (
 	parameters: OpenAPIV3.ParameterObject[],
-	location: 'query' | 'header'
+	location: 'query' | 'header',
+	toSchemaObject: (schema: unknown) => AsyncAPISchema | undefined
 ) => {
 	const properties: Record<string, unknown> = {}
 	const required: string[] = []
@@ -145,7 +143,7 @@ const getBinding = (
 	for (const parameter of parameters) {
 		if (parameter.in !== location) continue
 
-		properties[parameter.name] = parameter.schema
+		properties[parameter.name] = toSchemaObject(parameter.schema)
 		if (parameter.required) required.push(parameter.name)
 	}
 
@@ -210,13 +208,24 @@ export function createAsyncAPISchema(
 					.filter(([name]) => name in securitySchemes)
 					.map(getSecurityEntry)
 
-	const allSchemas: Record<
-		string,
-		OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject
-	> = { ...schemas }
-	for (const [name, schema] of Object.entries(components?.schemas ?? {}))
-		if (schema !== undefined)
-			allSchemas[name] = toSchemaObject(schema, openapiVersion)
+	const isOpenAPI30 = openapiVersion.startsWith('3.0.')
+
+	const toSchemaObject = (schema: unknown): AsyncAPISchema | undefined => {
+		// JSON Schema allows a boolean, AsyncAPI needs an object
+		if (schema === true) return {}
+		if (schema === false) return { not: {} }
+		if (schema) return convertSchema(schema, isOpenAPI30) as AsyncAPISchema
+	}
+
+	const allSchemas: Record<string, AsyncAPISchema> = Object.create(null)
+	for (const [name, value] of [
+		...Object.entries(schemas),
+		...Object.entries(components?.schemas ?? {})
+	]) {
+		const schema = toSchemaObject(value)
+		if (schema) allSchemas[name] = schema
+	}
+
 	const channels: Record<string, unknown> = Object.create(null)
 	const operations: Record<string, unknown> = {}
 
@@ -235,7 +244,7 @@ export function createAsyncAPISchema(
 		const addOperation = (
 			action: 'send' | 'receive',
 			sender: 'client' | 'server',
-			payload?: OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject
+			payload?: AsyncAPISchema
 		) => {
 			const message = `${sender}Message`
 			const name =
@@ -258,8 +267,8 @@ export function createAsyncAPISchema(
 			}
 		}
 
-		const body = getPayload(ws.requestBody)
-		const response = getPayload(ws.responses?.['200'])
+		const body = toSchemaObject(getContentSchema(ws.requestBody))
+		const response = toSchemaObject(getContentSchema(ws.responses?.['200']))
 
 		// Scalar hides a channel without an operation
 		if (body || !response) addOperation('receive', 'client', body)
@@ -274,8 +283,8 @@ export function createAsyncAPISchema(
 				)?.description
 			}
 
-		const query = getBinding(parameters, 'query')
-		const headers = getBinding(parameters, 'header')
+		const query = getBinding(parameters, 'query', toSchemaObject)
+		const headers = getBinding(parameters, 'header', toSchemaObject)
 
 		channels[id] = {
 			address,
@@ -314,7 +323,7 @@ export function createAsyncAPISchema(
 		asyncServers[key] = { title, ...server }
 	}
 
-	return convertDiscriminators({
+	return {
 		asyncapi: '3.0.0',
 		info: {
 			...info,
@@ -329,5 +338,5 @@ export function createAsyncAPISchema(
 		channels,
 		operations,
 		components: { schemas: usedSchemas, securitySchemes }
-	})
+	}
 }

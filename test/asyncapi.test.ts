@@ -6,7 +6,10 @@ import { Parser, DiagnosticSeverity } from '@asyncapi/parser'
 import { openapi } from '../src'
 import type { ElysiaOpenAPIConfig, OpenAPIVersion } from '../src/types'
 
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, setDefaultTimeout } from 'bun:test'
+
+// the first check loads the AsyncAPI parser, which can take over 5 seconds on a slow machine
+setDefaultTimeout(30_000)
 
 const createApp = (config?: ElysiaOpenAPIConfig<true, string>) =>
 	new Elysia().use(websocket()).use(openapi({ asyncapi: true, ...config }))
@@ -324,6 +327,71 @@ describe('AsyncAPI', () => {
 		}
 	)
 
+	it('converts the schemas in the detail of a route', async () => {
+		const getContent = (schema: unknown) => ({
+			description: '',
+			content: { 'application/json': { schema } }
+		})
+		const app = createApp({ openapiVersion: '3.0.3' })
+			.ws('/boolean', {
+				detail: {
+					requestBody: getContent(false),
+					responses: { 200: getContent(true) }
+				} as any,
+				message
+			})
+			.ws('/limits', {
+				detail: {
+					parameters: [
+						{
+							in: 'query',
+							name: 'room',
+							schema: { type: 'string', nullable: true }
+						}
+					],
+					responses: {
+						200: getContent({
+							type: 'number',
+							minimum: 0,
+							exclusiveMinimum: true,
+							nullable: true
+						})
+					}
+				} as any,
+				message
+			})
+
+		const { channels } = await getAsyncAPI(app)
+
+		expect(channels.wsBoolean.messages).toEqual({
+			clientMessage: { payload: { not: {} } },
+			serverMessage: { payload: {} }
+		})
+		expect(channels.wsLimits.messages.serverMessage.payload).toEqual({
+			type: ['number', 'null'],
+			exclusiveMinimum: 0
+		})
+		expect(channels.wsLimits.bindings.ws.query.properties).toEqual({
+			room: { type: ['string', 'null'] }
+		})
+		expect((await request(app, '/openapi/json')).status).toBe(200)
+	})
+
+	it('ignores a reference to a schema that is not documented', async () => {
+		const example = '#/components/schemas/toString'
+		const app = createApp().ws('/chat', {
+			response: t.String({ examples: [example] }),
+			message
+		})
+
+		const { channels, components } = await getAsyncAPI(app)
+
+		expect(channels.wsChat.messages.serverMessage.payload.examples).toEqual(
+			[example]
+		)
+		expect(components.schemas).toEqual({})
+	})
+
 	it('ignores a documented schema that is undefined', async () => {
 		const app = createApp({
 			documentation: {
@@ -366,6 +434,38 @@ describe('AsyncAPI', () => {
 		expect(
 			(await getJson(app, '/openapi/json')).components.schemas.Pet
 		).toEqual(Pet)
+	})
+
+	it('keeps the values in a schema that look like a keyword', async () => {
+		const value = {
+			discriminator: { propertyName: 'kind' },
+			nullable: true
+		}
+		const Values = {
+			type: 'object',
+			const: value,
+			enum: [value],
+			default: value,
+			examples: [value],
+			example: value,
+			properties: {
+				discriminator: {
+					type: 'object',
+					properties: { propertyName: { type: 'string' } }
+				}
+			}
+		} as any
+		const app = createApp({
+			openapiVersion: '3.0.3',
+			documentation: { components: { schemas: { Values } } }
+		}).ws('/chat', {
+			response: t.Ref('#/components/schemas/Values'),
+			message
+		})
+
+		expect((await getAsyncAPI(app)).components.schemas.Values).toEqual(
+			Values
+		)
 	})
 
 	it.each(['3.0.3', '3.1.0'] as const)(
