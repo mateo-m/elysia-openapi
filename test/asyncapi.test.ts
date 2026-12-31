@@ -377,6 +377,71 @@ describe('AsyncAPI', () => {
 		expect((await request(app, '/openapi/json')).status).toBe(200)
 	})
 
+	it('follows the references in the detail of a route', async () => {
+		const getContent = (schema: any) => ({
+			description: '',
+			content: { 'application/json': { schema } }
+		})
+		const app = createApp({
+			documentation: {
+				components: {
+					schemas: { Text: { type: 'string' } },
+					requestBodies: {
+						Body: getContent({ $ref: '#/components/schemas/Text' })
+					},
+					responses: {
+						Alias: { $ref: '#/components/responses/Reply' } as any,
+						Reply: getContent({ type: 'number' }),
+						Loop: { $ref: '#/components/responses/Loop' } as any
+					},
+					parameters: {
+						Room: {
+							in: 'query',
+							name: 'room',
+							required: true,
+							schema: { type: 'string' }
+						}
+					}
+				}
+			}
+		})
+			.ws('/chat', {
+				detail: {
+					requestBody: { $ref: '#/components/requestBodies/Body' },
+					responses: {
+						200: { $ref: '#/components/responses/Alias' }
+					},
+					parameters: [{ $ref: '#/components/parameters/Room' }]
+				},
+				message
+			})
+			.ws('/unresolved', {
+				detail: {
+					requestBody: { $ref: '#/components/requestBodies/Missing' },
+					responses: { 200: { $ref: '#/components/responses/Loop' } },
+					parameters: [{ $ref: '#/components/parameters/Missing' }]
+				},
+				message
+			})
+
+		const { channels, components } = await getAsyncAPI(app)
+
+		expect(channels.wsChat.messages).toEqual({
+			clientMessage: {
+				name: 'Text',
+				payload: { $ref: '#/components/schemas/Text' }
+			},
+			serverMessage: { payload: { type: 'number' } }
+		})
+		expect(channels.wsChat.bindings.ws.query).toEqual({
+			type: 'object',
+			properties: { room: { type: 'string' } },
+			required: ['room']
+		})
+		expect(components.schemas).toEqual({ Text: { type: 'string' } })
+		expect(channels.wsUnresolved.messages).toEqual({})
+	})
+
 	it('ignores a reference to a schema that is not documented', async () => {
 		const example = '#/components/schemas/toString'
 		const app = createApp().ws('/chat', {

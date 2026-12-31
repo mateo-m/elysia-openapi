@@ -19,7 +19,8 @@ const serverRegex = /^(\w+):\/\/([^/]+)(\/.*)?$/
 const pathParamRegex = /{([^}]+)}/g
 const schemaRefRegex = /"#\/components\/schemas\/([^"/]+)/g
 const modelRefRegex = /^#\/components\/schemas\/([^/]+)$/
-const schemeRefRegex = /^#\/components\/securitySchemes\/([^/]+)$/
+const componentRefRegex =
+	/^#\/components\/(parameters|requestBodies|responses|securitySchemes)\/([^/]+)$/
 
 // AsyncAPI reads JSON Schema, where `discriminator` is the name of a property.
 // OpenAPI 3.0 has `nullable` and boolean exclusive limits, JSON Schema doesn't
@@ -172,21 +173,27 @@ export function createAsyncAPISchema(
 	))
 		securitySchemes[name] = mapSecurityScheme(scheme)
 
-	const resolveScheme = (
-		name: string,
+	const resolveReference = <T extends object>(
+		value: T | OpenAPIV3.ReferenceObject | undefined,
 		seen = new Set<string>()
-	): ReturnType<typeof mapSecurityScheme> | undefined => {
-		const scheme = securitySchemes[name]
-		if (!scheme || !('$ref' in scheme)) return scheme
+	): T | undefined => {
+		if (!value || !('$ref' in value)) return value
 
-		const target = scheme.$ref.match(schemeRefRegex)?.[1]
-		if (!target || seen.has(target)) return
+		const [, type, name] = value.$ref.match(componentRefRegex) ?? []
+		if (!type || seen.has(value.$ref)) return
 
-		return resolveScheme(target, seen.add(target))
+		return resolveReference<T>(
+			(components as Record<string, any> | undefined)?.[type]?.[name],
+			seen.add(value.$ref)
+		)
 	}
 
 	const getSecurityEntry = ([name, scopes]: [string, string[]]) => {
-		const scheme = resolveScheme(name)
+		const $ref = `#/components/securitySchemes/${name}`
+		const source = resolveReference<OpenAPIV3_1.SecuritySchemeObject>({
+			$ref
+		})
+		const scheme = source && mapSecurityScheme(source)
 
 		// a `$ref` can't carry the scopes that a route needs
 		return scopes.length &&
@@ -194,7 +201,7 @@ export function createAsyncAPISchema(
 			'type' in scheme &&
 			(scheme.type === 'oauth2' || scheme.type === 'openIdConnect')
 			? { ...scheme, scopes }
-			: { $ref: `#/components/securitySchemes/${name}` }
+			: { $ref }
 	}
 
 	// AsyncAPI needs one scheme of the list, it can't make the list optional
@@ -238,7 +245,9 @@ export function createAsyncAPISchema(
 		let id = operationId
 		for (let i = 2; id in channels; i++) id = operationId + i
 
-		const parameters = (ws.parameters ?? []) as OpenAPIV3.ParameterObject[]
+		const parameters = (ws.parameters ?? [])
+			.map((x) => resolveReference<OpenAPIV3.ParameterObject>(x))
+			.filter((x) => x !== undefined)
 		const messages: Record<string, unknown> = {}
 
 		const addOperation = (
@@ -267,8 +276,12 @@ export function createAsyncAPISchema(
 			}
 		}
 
-		const body = toSchemaObject(getContentSchema(ws.requestBody))
-		const response = toSchemaObject(getContentSchema(ws.responses?.['200']))
+		const body = toSchemaObject(
+			getContentSchema(resolveReference(ws.requestBody))
+		)
+		const response = toSchemaObject(
+			getContentSchema(resolveReference(ws.responses?.['200']))
+		)
 
 		// Scalar hides a channel without an operation
 		if (body || !response) addOperation('receive', 'client', body)
