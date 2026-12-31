@@ -301,6 +301,74 @@ describe('AsyncAPI', () => {
 	})
 
 	it.each(['3.0.3', '3.1.0'] as const)(
+		'converts a documented schema that is a boolean with OpenAPI %s',
+		async (openapiVersion) => {
+			const app = createApp({
+				openapiVersion,
+				documentation: {
+					components: {
+						schemas: { Anything: true, Nothing: false } as any
+					}
+				}
+			}).ws('/chat', {
+				body: t.Ref('#/components/schemas/Nothing'),
+				response: t.Ref('#/components/schemas/Anything'),
+				message
+			})
+
+			expect((await getAsyncAPI(app)).components.schemas).toEqual({
+				Nothing: { not: {} },
+				Anything: {}
+			})
+			expect((await request(app, '/openapi/json')).status).toBe(200)
+		}
+	)
+
+	it('ignores a documented schema that is undefined', async () => {
+		const app = createApp({
+			documentation: {
+				components: { schemas: { Chat: undefined } as any }
+			}
+		})
+			.model({ Chat: t.Object({ say: t.String() }) })
+			.ws('/chat', { response: 'Chat', message })
+
+		expect(
+			(await getAsyncAPI(app)).components.schemas.Chat.properties
+		).toEqual({ say: { type: 'string' } })
+	})
+
+	it('converts a discriminator to the name of its property', async () => {
+		const discriminator = { propertyName: 'kind' }
+		const Pet = {
+			type: 'object' as const,
+			required: ['kind'],
+			properties: { kind: { type: 'string' as const } },
+			discriminator
+		}
+		const app = createApp({
+			documentation: { components: { schemas: { Pet } } }
+		}).ws('/pet', {
+			body: t.Object({ kind: t.String() }, { discriminator }),
+			response: t.Ref('#/components/schemas/Pet'),
+			message
+		})
+
+		const { channels, components } = await getAsyncAPI(app)
+
+		expect(
+			channels.wsPet.messages.clientMessage.payload.discriminator
+		).toBe('kind')
+		expect(components.schemas.Pet).toEqual({
+			...Pet,
+			discriminator: 'kind'
+		})
+		expect(
+			(await getJson(app, '/openapi/json')).components.schemas.Pet
+		).toEqual(Pet)
+	})
+
+	it.each(['3.0.3', '3.1.0'] as const)(
 		'documents a null message with OpenAPI %s',
 		async (openapiVersion) => {
 			const app = createApp({ openapiVersion })

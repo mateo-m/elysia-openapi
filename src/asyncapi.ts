@@ -59,6 +59,27 @@ const toJSONSchema = (value: unknown): unknown => {
 	return { title: schema.title, anyOf: [schema, { type: 'null' }] }
 }
 
+const toSchemaObject = (
+	schema: unknown,
+	openapiVersion: OpenAPIVersion
+): object => {
+	// JSON Schema allows a boolean, AsyncAPI needs an object
+	if (schema === true) return {}
+	if (schema === false) return { not: {} }
+
+	return (
+		openapiVersion.startsWith('3.0.') ? toJSONSchema(schema) : schema
+	) as object
+}
+
+// OpenAPI has an object where AsyncAPI has the name of the property
+const convertDiscriminators = <T>(document: T): T =>
+	JSON.parse(JSON.stringify(document), (key, value) =>
+		key === 'discriminator' && typeof value?.propertyName === 'string'
+			? value.propertyName
+			: value
+	)
+
 const describeSecurity = (
 	requirements: OpenAPIV3.SecurityRequirementObject[] = []
 ) => {
@@ -189,21 +210,13 @@ export function createAsyncAPISchema(
 					.filter(([name]) => name in securitySchemes)
 					.map(getSecurityEntry)
 
-	const documentedSchemas = components?.schemas ?? {}
 	const allSchemas: Record<
 		string,
 		OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject
-	> = {
-		...schemas,
-		...(openapiVersion.startsWith('3.0.')
-			? Object.fromEntries(
-					Object.entries(documentedSchemas).map(([name, schema]) => [
-						name,
-						toJSONSchema(schema)
-					])
-				)
-			: documentedSchemas)
-	}
+	> = { ...schemas }
+	for (const [name, schema] of Object.entries(components?.schemas ?? {}))
+		if (schema !== undefined)
+			allSchemas[name] = toSchemaObject(schema, openapiVersion)
 	const channels: Record<string, unknown> = Object.create(null)
 	const operations: Record<string, unknown> = {}
 
@@ -301,7 +314,7 @@ export function createAsyncAPISchema(
 		asyncServers[key] = { title, ...server }
 	}
 
-	return {
+	return convertDiscriminators({
 		asyncapi: '3.0.0',
 		info: {
 			...info,
@@ -316,5 +329,5 @@ export function createAsyncAPISchema(
 		channels,
 		operations,
 		components: { schemas: usedSchemas, securitySchemes }
-	}
+	})
 }
